@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import type { FuzzOptions } from './engine.ts';
 import { plainName, sourceOf, type Project } from './syntax.ts';
 import type { Runtime, Target } from './types.ts';
+import type { Level } from './levels.ts';
 
 /** Where outside data enters: the API, the method and line it is called at. */
 export interface Source {
@@ -45,6 +46,10 @@ export interface Surface {
    * packet the wrapper accepts) or a call no caller makes.
    */
   via: Target[];
+  /** How far its scope has grown (src/levels.ts): a discovered surface is a method's, and has none. */
+  level?: Level;
+  /** The surface it grew from. */
+  grownFrom?: string;
 }
 
 export type SourceKind = 'stdin' | 'file' | 'network' | 'request' | 'environment' | 'memory' | 'deserialize';

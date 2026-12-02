@@ -43,6 +43,7 @@ import { exposure, type Weakness } from './weaknesses.ts';
 import { describeFixtures, fixtureSeeds, fixturesOf } from './fixtures.ts';
 import { apiHint } from './apihint.ts';
 import { gapOf, mapTests, testsRunning, type TestMap } from './testmap.ts';
+import { grow, levelGuide, levelKind, levelOf, levelPromises, openApiOperations, readGrown, restoreGrown, type Grown } from './levels.ts';
 
 /** What every target is told, whatever the language: the same for every surface, so it is sent as the cached block. */
 const TARGETS = `A fuzz target is the file a project adds to OSS-Fuzz: the fuzzing engine calls its entry point millions of times with raw bytes and keeps the inputs that reach new code. It is judged by how much of the surface its inputs reach and by the defects it exposes.
@@ -431,6 +432,15 @@ export async function fuzzSurfaces(p: Project, rt: Runtime, models: { judge: Dec
     const entries = ids.map((id) => p.byId.get(id)).filter((t): t is Target => !!t);
     if (entries.length) { const x = surfaceOf(p, rt, entries); if (!known.has(x.id)) known.set(x.id, x); }
   }
+  // Surfaces grown from plateaued ones in earlier sessions (src/levels.ts), each kept while the surface it grew from is fuzzed
+  // here: a chain (method, group, feature, security) is restored link by link.
+  const grownFile = join(store.root, 'levels.json');
+  const grownBefore: Grown[] = readGrown(grownFile);
+  const grownFrom = new Map<string, string>();
+  for (let added = true; added; ) {
+    added = false;
+    for (const x of restoreGrown(p, rt, grownBefore)) if (known.has(x.grownFrom!) && !known.has(x.id)) { known.set(x.id, x); grownFrom.set(x.grownFrom!, x.id); added = true; }
+  }
   // Surfaces the judge has scored, this session or before (store.ts SurfaceWorth); the rest stand on the code-read prior.
   const scored = new Set<string>();
   /** What the project's tests run and check, once measured (src/testmap.ts, started below). */
@@ -597,9 +607,30 @@ export async function fuzzSurfaces(p: Project, rt: Runtime, models: { judge: Dec
   // runs, on a timer, since the workers are all inside their turns most of the time.
   const freeing = setInterval(() => void freeTrees(), 15_000);
   const scoring = scoreSurfaces(stopping).catch((error) => log(`  worth: ${String((error as Error).message).split('\n')[0]}`));
+  /**
+   * A surface whose coverage has plateaued with every promise checked, this session or before, grows one level (src/levels.ts): its stateful group, then
+   * the feature driving it, then that feature for security. The grown surface has had no turn, so it is fuzzed next.
+   */
+  const escalate = () => {
+    let grew = false;
+    for (const [id, x] of [...known]) {
+      if (grownFrom.has(id) || !standings.get(id)?.plateaued) continue;
+      const up = grow(p, rt, x);
+      grownFrom.set(id, up?.id ?? '');
+      if (!up || known.has(up.id)) continue;
+      known.set(up.id, up);
+      standings.set(up.id, standingOf(up));
+      grownBefore.push({ level: up.level!, from: id, entries: up.entries.map((e) => e.id) });
+      log(`  grow: ${id} (${levelOf(x)}) has plateaued: fuzzing its ${up.level}, ${up.id}: ${up.entries.map((e) => e.qualifiedName).slice(0, 6).join(', ')}${up.entries.length > 6 ? ', …' : ''}`);
+      grew = true;
+    }
+    if (grew) { mkdirSync(store.root, { recursive: true }); writeFileSync(grownFile, JSON.stringify(grownBefore, null, 2)); }
+  };
   const nextSurface = async (): Promise<string | undefined> => {
     for (;;) {
       if (stopping()) return undefined;
+      // Grown first, so a surface that just grew is in the queue this pick, ahead of the plateaued one it grew from.
+      escalate();
       const ids = [...known.keys()].filter((id) => !busy.has(id));
       const queue = rank(ids.map((id) => standings.get(id)!), canWrite()).map((i) => ids[i]);
       queue.sort((a, b) => (turns.get(a) ?? 0) - (turns.get(b) ?? 0));
@@ -838,6 +869,8 @@ async function fuzzBatch(surfaces: Surface[], p: Project, rt: Runtime, models: {
   };
   const kindsPart = (t: number, others: Live[]): string => {
     const surface = surfaces[t];
+    const forced = levelKind(surface, !!o.built?.service && isHandler(surface));
+    if (forced) { const k = HARNESS_KINDS.find((x) => x.id === forced)!; return `THE KIND TO WRITE: ${k.id}. The target is a ${k.name} harness at this surface's level: it ${k.does}`; }
     const scores = { ...(store.load(surface, sourceHash(p, surface)).worth?.kinds ?? {}) };
     const fromTest = measuredTests(t).length > 0;
     if (!Object.keys(scores).length && !o.built?.service && !fromTest) return '';
@@ -849,6 +882,13 @@ async function fuzzBatch(surfaces: Surface[], p: Project, rt: Runtime, models: {
     const next = ranked.find((k) => k.score >= 1 / 8 && !have.has(k.id));
     const lines = ranked.map((k) => `${k.id} (${k.name}, ${Math.round(k.score * 100)}%${have.has(k.id) ? ', a kept target is one' : ''}): ${k.does}`);
     return `KINDS OF HARNESS, scored by a judge for this surface by how likely each is to expose a defect a maintainer fixes:\n${lines.join('\n')}\n\n${next ? `THE KIND TO WRITE NOW: ${next.id}. The target is a ${next.name} harness: it ${next.does}. It still reaches the entry points with nearly every input and keeps the other rules above.` : 'Every kind worth writing has a kept target: write the kind whose assertions the code reached least.'} A kind under 12% is not worth a target here.`;
+  };
+  /** The repository's OpenAPI operations, read once for the batch's feature and security targets. */
+  let api: string | undefined;
+  /** A security surface's weakness classes: those its entry points were found exposed to, or the whole catalog when none was asked. */
+  const securityWeaknesses = (t: number): Weakness[] => {
+    const ws = [...new Map(surfaces[t].entries.flatMap((e) => exposed.get(`${rt.language}|${e.qualifiedName}`) ?? []).map((w) => [w.id, w])).values()];
+    return ws.length ? ws : o.weaknesses ?? [];
   };
   const write = async (t: number, ask: Ask, others: Live[], background = false): Promise<Written | string> => {
     if (Date.now() >= until) return 'the search time is up';
@@ -918,6 +958,7 @@ async function fuzzBatch(surfaces: Surface[], p: Project, rt: Runtime, models: {
         o.built?.service ? `THE PROJECT'S OWN SERVICE IS DEPLOYED IN THIS CONTAINER at ${o.built.service.url}, with its database and settings; the settings and credentials are in /src/refuzz-run.env (read it at the target's start): ${Object.keys(o.built.service.env).join(', ')}. A target that drives the API starts the project's HTTP server inside the target, the way the project's API tests construct it, against that same database and configuration, and sends it requests: coverage is measured in the target's process, so a request to a server in another process reaches nothing.` : '',
         ws.length ? `WEAKNESS CLASSES THIS CODE IS EXPOSED TO (inputs and assertions should test each):\n${ws.map((w) => `${w.id} ${w.name}: ${w.invariant}${w.attacks?.length ? ` Inputs that attack it: ${w.attacks.join('; ')}` : ''}`).join('\n')}` : '',
         promised.length ? `PROMISES THIS SURFACE'S ENTRY POINTS MAKE (assert those the target can, on the inputs where each applies, and name the ids it checks):\n${promised.map((x) => `${x.id}: ${x.statement} (${x.source})`).join('\n')}` : '',
+        levelGuide(surface, { api: levelOf(surface) === 'method' ? '' : (api ??= openApiOperations(p.dir)), service: !!o.built?.service, weaknesses: levelOf(surface) === 'security' ? securityWeaknesses(t) : undefined }),
         ask.kind === 'fix' || ask.kind === 'decompose' ? '' : kindsPart(t, others),
         ask.kind === 'decompose' ? `DECOMPOSE THIS SURFACE. Its targets call the entry point, where the input space is vast and the deep states rare. Each function listed under FUNCTIONS TO WRITE A PART FOR is one the entry point hands its input to: state the property of it that the surface's promises rest on, and write one target for it that calls the function directly. A part's target gives the function exactly what its callers can, no less and no tidier: read every call site shown and build arguments as they do there, with everything they pass (the rest of the buffer after the field it decodes, a slice longer than the length it declares, every value an earlier step can leave), or its failures are not the project's, and a tidier input hides the bugs the callers' inputs reach. Sizes, counts, lengths and repetitions come from a few bytes and reach their type's limits and past them (a row of 70,000 cells for a 16-bit count): the target builds the large input itself, since the fuzzer's inputs stay small. A function its file hides from others (static in C or C++, private or internal elsewhere) is still a part: its target reaches it the way that language lets a test in (C and C++: #include the function's own source file in the target, so the static function is defined in it; elsewhere, the test-only access the project's own tests use).${others.some((x) => !x.inner) ? `\nTHE SURFACE'S OWN TARGETS, WHICH CALL THE ENTRY POINT:\n${others.filter((x) => !x.inner).map((x) => `--- ${x.name}\n${x.source}`).join('\n')}` : ''}` : '',
         ask.kind === 'improve' ? `THIS SURFACE'S FUZZ TARGETS, WHICH KEEP RUNNING. After the last iteration, choose the one move that gets inputs into the code listed below.\n${others.map((x) => `--- ${x.name}\n${x.source}`).join('\n')}\n\n${ask.note}` : '',
@@ -984,7 +1025,7 @@ async function fuzzBatch(surfaces: Surface[], p: Project, rt: Runtime, models: {
     const surface = surfaces[t];
     const ws = [...new Map(surface.entries.flatMap((e) => byName.get(e.qualifiedName) ?? []).map((w) => [w.id, w])).values()];
     const fields = {
-      plan: 'For each entry point, what its documentation, signature and code promise a caller: the error it raises or returns for malformed, truncated, missing or out-of-range input; what it returns; round trips (decoding what it encoded, parsing what it printed); two documented ways of computing the same thing that must agree; bounds (output size against input size, declared lengths and counts respected). Then what each weakness class listed requires of these functions.',
+      plan: 'For each entry point, what its documentation, signature and code promise a caller: the error it raises or returns for malformed, truncated, missing or out-of-range input; what it returns; round trips (decoding what it encoded, parsing what it printed); two documented ways of computing the same thing that must agree; bounds (output size against input size, declared lengths and counts respected). Then what each weakness class listed requires of these functions.' + levelPromises(surface),
       promises: 'A JSON array, one element per promise: {"id": a short id, lowercase words joined by hyphens, naming the function and what it promises; "statement": one sentence a fuzz target can assert after the call, naming the function, the inputs it is about and the outcome promised; "source": where it comes from: "doc comment of <function>", "signature of <function>", "code of <function>", or the weakness class id}. For each weakness class listed, one promise whose id is the class id in lowercase ("cwe-20"), stating its invariant for these functions. Only what the documentation, signature, code or a listed class promises; [] when nothing.',
     };
     const cuts = new Map<number, number>();

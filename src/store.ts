@@ -294,6 +294,8 @@ export class SurfaceStore {
     put(join(dir, 'surface.yaml'), `${yaml({
       id: s.id,
       language: s.language,
+      level: s.level ?? 'method',
+      grown_from: s.grownFrom,
       confirmed: reached.size > 0,
       entries: s.entries.map((e) => ({ name: e.qualifiedName, at: `${e.path}:${e.line}`, reached: reached.has(e.qualifiedName) })),
       sources: s.sources.map((x) => ({ kind: x.kind, api: x.api, at: `${x.path}:${x.line}`, in: x.in })),
