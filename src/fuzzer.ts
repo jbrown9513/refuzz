@@ -631,7 +631,8 @@ export async function fuzzSurfaces(p: Project, rt: Runtime, models: { judge: Dec
       if (stopping()) return undefined;
       // Grown first, so a surface that just grew is in the queue this pick, ahead of the plateaued one it grew from.
       escalate();
-      const ids = [...known.keys()].filter((id) => !busy.has(id));
+      // A surface that has grown is fuzzed through the level above it: it is picked again only for a fix.
+      const ids = [...known.keys()].filter((id) => !busy.has(id) && (!grownFrom.get(id) || fixes.has(id)));
       const queue = rank(ids.map((id) => standings.get(id)!), canWrite()).map((i) => ids[i]);
       queue.sort((a, b) => (turns.get(a) ?? 0) - (turns.get(b) ?? 0));
       // The writer proposes surfaces for code nothing covers once what changed and what was never fuzzed have had their turn.
@@ -651,7 +652,7 @@ export async function fuzzSurfaces(p: Project, rt: Runtime, models: { judge: Dec
         })();
       }
       const all = [...known.keys()];
-      const done = all.every((id) => turns.has(id) && standings.get(id)!.plateaued) && !fixes.size;
+      const done = all.every((id) => !!grownFrom.get(id) || (turns.has(id) && standings.get(id)!.plateaued)) && !fixes.size;
       // With no time limit, a session whose surfaces have all plateaued is done; with one, plateaued surfaces fuzz on.
       if (!Number.isFinite(deadline) && done && !busy.size && !proposing) return undefined;
       const id = queue.find((x) => Number.isFinite(deadline) || !(turns.has(x) && standings.get(x)!.plateaued) || fixes.has(x));
